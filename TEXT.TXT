@@ -1,0 +1,375 @@
+
+const express = require("express");
+const moment = require("moment-timezone");
+const cron = require("node-cron");
+const ccxt = require("ccxt");
+const axios = require("axios");
+const app = express();
+const port = 3005;
+// 📌 Lưu trạng thái lệnh đang mở theo từng symbol
+const openPositions = {};
+console.log("🟢 Đang chạy bot từ file: demo.js");
+
+// ✅ Cấu hình tài khoản OKX (sandbox)
+const okx = new ccxt.okx({
+  apiKey: "fbff117d-9a5e-4997-b105-74a0e87fd31c",
+  secret: "C9D8FE1076D387089DD2DA2DCF030C2C",
+  password: "Voduyquang@123.",
+  timeout: 30000,
+  enableRateLimit: true,
+  options: {
+    defaultType: "future",
+  },
+});
+okx.setSandboxMode(true);
+
+// ✅ Gửi tin nhắn Telegram (DÙNG CHUNG)
+async function sendTelegramMessage(message) {
+  const botToken = "7712134125:AAFCRLzZvPdz-gDY-9RqpQzBnEjTgMm-Hns";
+  const chatId = "5048835598";
+  const url = `https://api.telegram.org/bot${botToken}/sendMessage`;
+  try {
+    await axios.post(url, { chat_id: chatId, text: message });
+    console.log("✅ Đã gửi cảnh báo Telegram.");
+  } catch (error) {
+    console.error("❌ Lỗi gửi Telegram:", error.message);
+  }
+}
+
+// ✅ Tính RSI
+function calculateRSI(closes, length = 14) {
+  if (closes.length < length) return null;
+  let gains = [],
+    losses = [];
+  for (let i = 1; i < closes.length; i++) {
+    let change = closes[i] - closes[i - 1];
+    gains.push(change > 0 ? change : 0);
+    losses.push(change < 0 ? Math.abs(change) : 0);
+  }
+  let avgGain = gains.slice(0, length).reduce((a, b) => a + b, 0) / length;
+  let avgLoss = losses.slice(0, length).reduce((a, b) => a + b, 0) / length;
+  let RSI = [];
+  for (let i = length; i < closes.length; i++) {
+    let change = closes[i] - closes[i - 1];
+    let gain = change > 0 ? change : 0;
+    let loss = change < 0 ? Math.abs(change) : 0;
+    avgGain = (avgGain * (length - 1) + gain) / length;
+    avgLoss = (avgLoss * (length - 1) + loss) / length;
+    let RS = avgLoss === 0 ? 100 : avgGain / avgLoss;
+    RSI.push(100 - 100 / (1 + RS));
+  }
+  return RSI;
+}
+
+// ✅ Tính độ biến động (volatility)
+function calculateVolatility(closes) {
+  let diffs = closes.map((c, i) => (i === 0 ? 0 : Math.abs(c - closes[i - 1])));
+  const avg = diffs.reduce((a, b) => a + b, 0) / diffs.length;
+  return avg;
+}
+
+// ✅ Theo dõi TP/SL cho mọi lệnh (DÙNG CHUNG)
+// 🔄  monitorPosition ĐỂ PHÁT HIỆN lệnh đã bị đóng tay
+async function monitorPosition(
+  symbol,
+  entryPrice,
+  takeProfit,
+  stopLoss,
+  positionSide,
+  source = "BOT"
+) {
+  const checkInterval = 5000;
+  const tpPrice =
+    positionSide === "LONG"
+      ? entryPrice * (1 + takeProfit / 100)
+      : entryPrice * (1 - takeProfit / 100);
+  const slPrice =
+    positionSide === "LONG"
+      ? entryPrice * (1 - stopLoss / 100)
+      : entryPrice * (1 + stopLoss / 100);
+
+  const interval = setInterval(async () => {
+    try {
+      const positions = await okx.fetchPositions();
+      const stillOpen = positions.find(
+        (p) =>
+          p.info?.instId === symbol &&
+          p.info?.posSide?.toUpperCase() === positionSide.toUpperCase() &&
+          parseFloat(p.contracts) > 0
+      );
+
+      if (!stillOpen) {
+        clearInterval(interval);
+        delete openPositions[symbol];
+        console.log(`⛔ Vị thế ${symbol} đã bị đóng tay. Dừng theo dõi.`);
+        return;
+      }
+
+      const ticker = await okx.fetchTicker(symbol);
+      const currentPrice = ticker.last;
+
+      if (
+        (positionSide === "LONG" && currentPrice >= tpPrice) ||
+        (positionSide === "SHORT" && currentPrice <= tpPrice)
+      ) {
+        clearInterval(interval);
+        delete openPositions[symbol];
+        await sendTelegramMessage(
+          `🎯 ĐÃ CHỐT TP LỆNH ${positionSide} ${symbol}\nGiá hiện tại: ${currentPrice.toFixed(
+            2
+          )}\nNguồn: ${source}`
+        );
+      } else if (
+        (positionSide === "LONG" && currentPrice <= slPrice) ||
+        (positionSide === "SHORT" && currentPrice >= slPrice)
+      ) {
+        clearInterval(interval);
+        delete openPositions[symbol];
+        await sendTelegramMessage(
+          `🛑 ĐÃ HIT SL LỆNH ${positionSide} ${symbol}\nGiá hiện tại: ${currentPrice.toFixed(
+            2
+          )}\nNguồn: ${source}`
+        );
+      }
+    } catch (err) {
+      console.error("❌ Lỗi theo dõi lệnh:", err.message);
+    }
+  }, checkInterval);
+}
+
+// =============================================
+// 🚀 PHẦN 2: VÀO LỆNH THEO TÍN HIỆU
+// =============================================
+async function entry() {
+  const symbol = "BTC-USDT-SWAP";
+  const interval = "5m";
+  const leverage = 20;
+  const amount = 100;
+  const takeProfit = 0.2; // 0.2% TP // Lưu ý: SL sẽ được tính theo % từ giá entry, không phải giá
+  const stopLoss = 2;
+  console.log(
+    "▶️ Bot đang kiểm tra tín hiệu lúc:",
+    moment().format("HH:mm:ss")
+  );
+
+  // 🛡️ Kiểm tra lệnh thực tế từ OKX thay vì chỉ dùng biến RAM
+  const realOpen = await hasRealPosition(symbol);
+  if (realOpen) {
+    console.log(`⏸ Lệnh ${symbol} đang mở (trên sàn), bỏ qua.`);
+    return;
+  }
+
+  try {
+    const ticker = await okx.fetchTicker(symbol);
+    const ethPrice = ticker.last;
+    const quantity = (amount * leverage) / ethPrice;
+    const ohlcv = await okx.fetchOHLCV(symbol, interval, undefined, 18);
+    if (!ohlcv || ohlcv.length < 18)
+      return console.log("Không đủ dữ liệu nến.");
+
+    const formatted = ohlcv.map(([t, o, h, l, c]) => ({ close: c }));
+    const closes = formatted.map((c) => c.close).slice(0, -1);
+    if (closes.length < 15) return console.log("Không đủ dữ liệu RSI");
+
+    const rsiArr = [
+      calculateRSI(closes.slice(0, 15))?.[0],
+      calculateRSI(closes.slice(1, 16))?.[0],
+      calculateRSI(closes.slice(2, 17))?.[0],
+    ].filter(Boolean);
+    const avgRsi = rsiArr.reduce((a, b) => a + b, 0) / rsiArr.length;
+    const volatility = calculateVolatility(closes.slice(-10));
+    const rsiThreshold = volatility > 5 ? 45 : 35;
+
+    const isLong = avgRsi < rsiThreshold;
+    const isShort = avgRsi > 100 - rsiThreshold;
+
+    if (isLong || isShort) {
+      const side = isLong ? "LONG" : "SHORT";
+      openPositions[symbol] = true;
+      console.log(`🔔 Tín hiệu ${side} với RSI:`, avgRsi);
+      await placeMarketOrder(
+        symbol,
+        quantity,
+        takeProfit,
+        stopLoss,
+        ethPrice,
+        side
+      );
+      await monitorPosition(
+        symbol,
+        ethPrice,
+        takeProfit,
+        stopLoss,
+        side,
+        "entry"
+      );
+    } else {
+      console.log({
+        symbol,
+        rsi: rsiArr,
+        entry: "⏸ Không có tín hiệu đủ mạnh.",
+      });
+    }
+  } catch (err) {
+    console.log({ error: "Lỗi lấy dữ liệu hoặc xử lý:", details: err.message });
+  }
+}
+
+// 📌 THÊM HÀM KIỂM TRA VỊ THẾ THẬT
+async function hasRealPosition(symbol) {
+  try {
+    const positions = await okx.fetchPositions();
+    const found = positions.find(
+      (p) => p.symbol === symbol && parseFloat(p.contracts) > 0
+    );
+    return !!found;
+  } catch (err) {
+    console.error("❌ Lỗi kiểm tra vị thế thật:", err.message);
+    return false;
+  }
+}
+
+// =============================================
+// 🧪 PHẦN 3: ÉP LỆNH NGAY (VÀO LỆNH THỦ CÔNG)
+// =============================================
+async function forceEntry(side = "LONG") {
+  const symbol = "BTC-USDT-SWAP";
+  const leverage = 20;
+  const amount = 100;
+  const takeProfit = 1;
+  const stopLoss = 3;
+
+  // 🛡️ Kiểm tra có đang có vị thế thật không
+  const realOpen = await hasRealPosition(symbol);
+  if (realOpen) {
+    console.log(`⏸ Lệnh ${symbol} đang mở (trên sàn), ép lệnh bị từ chối.`);
+    return;
+  }
+
+  try {
+    const ticker = await okx.fetchTicker(symbol);
+    const entryPrice = ticker.last;
+    const quantity = (amount * leverage) / entryPrice;
+
+    console.log(`🚨 Ép vào lệnh ${side} ngay lập tức`);
+    openPositions[symbol] = true;
+    await placeMarketOrder(
+      symbol,
+      quantity,
+      takeProfit,
+      stopLoss,
+      entryPrice,
+      side
+    );
+    await monitorPosition(
+      symbol,
+      entryPrice,
+      takeProfit,
+      stopLoss,
+      side,
+      "forceEntry"
+    );
+  } catch (err) {
+    console.error("❌ Lỗi ép lệnh:", err.message);
+  }
+}
+
+// ✅ Đặt lệnh Market chung
+// 🔄 SỬA LẠI placeMarketOrder để XÓA biến RAM nếu lỗi
+async function placeMarketOrder(
+  symbol,
+  quantity,
+  takeProfit,
+  stopLoss,
+  entryPrice,
+  positionSide
+) {
+  try {
+    const side = positionSide === "LONG" ? "buy" : "sell";
+    await okx.createMarketOrder(symbol, side, quantity, undefined, {
+      tdMode: "cross",
+      posSide: positionSide === "LONG" ? "long" : "short",
+    });
+
+    console.log(
+      `✅ Đã vào lệnh ${side.toUpperCase()} với số lượng ${quantity}`
+    );
+    await sendTelegramMessage(
+      `✅ ĐÃ VÀO LỆNH ${side.toUpperCase()} ${symbol}\nSố lượng: ${quantity.toFixed(
+        3
+      )}\nEntry: ${entryPrice.toFixed(
+        2
+      )}\nTP: ${takeProfit}% | SL: ${stopLoss}%`
+    );
+  } catch (err) {
+    console.error("❌ Lỗi đặt lệnh OKX:", err);
+    delete openPositions[symbol]; // ⚠️ Xoá flag nếu fail
+    await sendTelegramMessage(
+      `❌ Không thể đặt lệnh ${symbol}. Lý do: ${err.message}`
+    );
+  }
+}
+
+// =============================================
+// 🌐 PHẦN 4: API & SERVER
+// =============================================
+app.get("/entry-now", async (req, res) => {
+  await entry();
+  res.send("🔄 Đã chạy kiểm tra tín hiệu entry()");
+});
+
+app.get("/force-entry", async (req, res) => {
+  const side = req.query.side || "LONG";
+  await forceEntry(side);
+  res.send(`🚨 Đã ép vào lệnh ${side}`);
+});
+
+app.get("/close-now", async (req, res) => {
+  const symbol = req.query.symbol || "ETH-USDT-SWAP";
+  const side = req.query.side || "LONG";
+  try {
+    await closePosition(symbol, side);
+    await sendTelegramMessage(`🛑 ĐÃ ĐÓNG LỆNH THỦ CÔNG: ${symbol} - ${side}`);
+    res.send("✅ Đã đóng lệnh và gửi cảnh báo.");
+  } catch (err) {
+    res.status(500).send("❌ Lỗi đóng lệnh: " + err.message);
+  }
+});
+async function closePosition(symbol, positionSide) {
+  const realOpen = await hasRealPosition(symbol);
+  if (!realOpen) {
+    console.log(`⚠️ Không có vị thế thực tế ${symbol}, bỏ qua đóng lệnh.`);
+    throw new Error("Không có vị thế thực tế.");
+  }
+
+  const closeSide = positionSide === "LONG" ? "sell" : "buy";
+  const ticker = await okx.fetchTicker(symbol);
+  const price = ticker.last;
+  const amount = 50;
+  const leverage = 20;
+  const quantity = (amount * leverage) / price;
+
+  try {
+    await okx.createMarketOrder(symbol, closeSide, quantity, undefined, {
+      tdMode: "isolated",
+      posSide: positionSide === "LONG" ? "long" : "short",
+    });
+
+    delete openPositions[symbol]; // ✅ Đảm bảo dọn sạch biến RAM
+    console.log(`✅ Đã đóng vị thế ${positionSide}`);
+  } catch (err) {
+    console.error("❌ Lỗi đóng vị thế:", err.message);
+    throw err;
+  }
+}
+
+// Cron chạy mỗi 5 phút
+cron.schedule("10 */5 * * * *", async () => {
+  await entry();
+});
+
+app.listen(port, () => {
+  console.log(`📡 Server chạy tại http://localhost:${port}`);
+});
+
+// forceEntry("LONG"); // <- DÒNG TEST KHỞI ĐỘNG — COMMENT LẠI NẾU KHÔNG MUỐN ÉP LỆNH

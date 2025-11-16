@@ -1,0 +1,5 @@
+{
+  "watch": ["demo.js"],
+  "ext": "js",
+  "ignore": ["index.js", "test.js", "backup.js", "*.txt", "logs/*"]
+}
